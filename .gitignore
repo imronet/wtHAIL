@@ -11,9 +11,11 @@ dist/
 
 # Persistent state & runtime data
 data/
+data/users.json
 *.db
 *.sqlite
 state.json
+users.json
 
 # Logs
 logs/

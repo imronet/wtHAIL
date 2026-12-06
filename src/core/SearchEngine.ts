@@ -1,5 +1,5 @@
 import { fetch as undiciFetch } from 'undici';
-import type { SearchProviderName, SearchResponse, SearchResult } from '../types';
+import type { FunaMode, SearchProviderName, SearchResponse, SearchResult } from '../types';
 import { Logger } from '../utils/logger';
 
 export interface SearchEngineConfig {
@@ -133,18 +133,24 @@ export class SearchEngine {
   /**
    * Builds a targeted search query to avoid homonyms and lyrics/store noise.
    */
-  public buildQuery(artistName: string): string {
+  public buildQuery(artistName: string, mode: FunaMode = 'normal'): string {
     const cleanName = artistName.replace(/"/g, '').trim();
+    if (mode === 'israel') {
+      return `"${cleanName}" (Israel OR Palestine OR Gaza OR Zionism OR boycott OR BDS OR "supports Israel" OR "apoya a Israel") -lyrics -letra -chords`;
+    }
     return `"${cleanName}" (polémica OR controversia OR escándalo OR cancelado OR accused OR controversy OR scandal) -lyrics -letra -chords`;
   }
 
   /**
-   * Searches for controversies related to the given artist.
+   * Searches for controversies related to the given artist, returning up to 5 cleaned results.
    * Primary: Brave Search API (when configured).
    * Secondary (Fallback): Google Custom Search JSON API when Brave fails or returns 429/403/402.
    */
-  public async searchControversy(artistName: string): Promise<SearchResponse> {
-    const query = this.buildQuery(artistName);
+  public async searchControversy(
+    artistName: string,
+    mode: FunaMode = 'normal',
+  ): Promise<SearchResponse> {
+    const query = this.buildQuery(artistName, mode);
     const hasBrave = Boolean(this.config.braveSearchApiKey);
     const hasGoogle = Boolean(this.config.googleApiKey && this.config.googleCseId);
 
@@ -158,7 +164,7 @@ export class SearchEngine {
       try {
         const braveResults = await this.searchBrave(query, this.config.braveSearchApiKey);
         return {
-          results: this.filterAndRankResults(braveResults),
+          results: this.filterAndRankResults(braveResults).slice(0, 5),
           provider: 'Brave Search',
           query,
         };
@@ -186,7 +192,7 @@ export class SearchEngine {
       this.config.googleCseId!,
     );
     return {
-      results: this.filterAndRankResults(googleResults),
+      results: this.filterAndRankResults(googleResults).slice(0, 5),
       provider: 'Google CSE',
       query,
     };
@@ -224,9 +230,9 @@ export class SearchEngine {
         Boolean(item.title && item.link),
       )
       .map((item) => ({
-        title: item.title.trim(),
+        title: this.cleanHtmlText(item.title),
         url: item.link.trim(),
-        snippet: (item.snippet ?? '').trim(),
+        snippet: this.cleanHtmlText(item.snippet ?? ''),
         displayLink: item.displayLink?.trim() || this.extractHostname(item.link),
         provider: 'Google CSE' as SearchProviderName,
       }));
@@ -262,9 +268,9 @@ export class SearchEngine {
         Boolean(item.title && item.url),
       )
       .map((item) => ({
-        title: item.title.trim(),
+        title: this.cleanHtmlText(item.title),
         url: item.url.trim(),
-        snippet: (item.description ?? '').trim(),
+        snippet: this.cleanHtmlText(item.description ?? ''),
         displayLink: item.meta_url?.hostname?.trim() || this.extractHostname(item.url),
         provider: 'Brave Search' as SearchProviderName,
       }));
@@ -316,5 +322,18 @@ export class SearchEngine {
     } catch {
       return '';
     }
+  }
+
+  private cleanHtmlText(raw: string): string {
+    return raw
+      .replace(/<[^>]*>/g, '')
+      .replace(/&amp;/g, '&')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&#x27;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
   }
 }

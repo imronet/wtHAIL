@@ -1,6 +1,14 @@
 import { EventEmitter } from 'node:events';
-import type { FunaEvent, SearchResult, SpotifyArtist, SpotifyTrack } from '../types';
+import type {
+  FunaEvent,
+  FunaMode,
+  SearchResult,
+  SpotifyArtist,
+  SpotifyTrack,
+} from '../types';
+import type { UserRegistry } from '../users/UserRegistry';
 import { Logger } from '../utils/logger';
+import type { DramaAnalyzer } from './DramaAnalyzer';
 import type { SearchEngine } from './SearchEngine';
 import type { StateStore } from './StateStore';
 
@@ -14,6 +22,10 @@ export class ManualCooldownError extends Error {
   }
 }
 
+export type ManualFunaOutcome =
+  | { relevant: true; event: FunaEvent }
+  | { relevant: false; mode: FunaMode; artistName: string };
+
 export class FunaOrchestrator extends EventEmitter {
   private readonly logger: Logger;
   private readonly manualUserCooldowns = new Map<string, number>();
@@ -21,6 +33,8 @@ export class FunaOrchestrator extends EventEmitter {
   constructor(
     private readonly searchEngine: SearchEngine,
     private readonly stateStore: StateStore,
+    private readonly dramaAnalyzer: DramaAnalyzer,
+    private readonly userRegistry: UserRegistry,
     logger?: Logger,
   ) {
     super();
@@ -28,56 +42,104 @@ export class FunaOrchestrator extends EventEmitter {
   }
 
   /**
-   * Automatic mode (Spotify Now Playing):
-   * 1. Ignore if track is paused or track.id matches lastTrackId.
-   * 2. Consecutive artist filter: start with primary artist; if equal to lastProcessedArtistId,
-   *    check secondary artists.
-   * 3. 1-hour timeframe filter: if candidate was processed in the last 60m, iterate remaining
-   *    artists looking for one not in cooldown and not equal to lastProcessedArtistId.
-   * 4. Search controversies, pick first unposted URL, update StateStore, and emit 'funa'.
+   * Multi-user automatic mode (Discord PresenceWatcher):
+   * Tracks per-user lastTrackId, consecutive artist, and 60-minute artist cooldown.
+   * Emits 'funa' both when a relevant controversy is found and when the artist is clean.
    */
-  public async handleTrack(track: SpotifyTrack, now: number = Date.now()): Promise<FunaEvent | null> {
+  public async handleUserTrack(
+    userId: string,
+    track: SpotifyTrack,
+    now: number = Date.now(),
+  ): Promise<FunaEvent | null> {
+    const user = this.userRegistry.getUser(userId);
+    if (!user || !user.active || user.muted) {
+      return null;
+    }
+
     if (!track.isPlaying || track.artists.length === 0) {
       return null;
     }
 
-    if (track.id === this.stateStore.getLastTrackId()) {
+    if (track.id === user.lastTrackId) {
       return null;
     }
 
-    // Mark track as seen immediately so we don't re-evaluate on subsequent ticks
-    this.stateStore.setLastTrackId(track.id);
+    this.userRegistry.setLastTrackId(userId, track.id);
 
-    const candidate = this.selectEligibleArtist(track.artists, now);
+    const candidate = this.selectEligibleArtist(
+      track.artists,
+      user.lastProcessedArtistId,
+      (artistId) => this.userRegistry.isArtistInCooldown(userId, artistId, ARTIST_COOLDOWN_MS, now),
+    );
+
     if (!candidate) {
-      await this.stateStore.save(now);
+      await this.userRegistry.save(now);
       this.logger.debug(
-        `Skipping track "${track.name}": all artists filtered by consecutive/1h cooldown.`,
+        `Skipping track "${track.name}" for user ${userId}: all artists filtered by consecutive/1h cooldown.`,
       );
       return null;
     }
 
-    this.logger.info(`Investigating artist "${candidate.name}" (from track "${track.name}")...`);
+    this.logger.info(
+      `Investigating artist "${candidate.name}" for user ${userId} (mode: ${user.mode}, track: "${track.name}")...`,
+    );
 
-    const searchResponse = await this.searchEngine.searchControversy(candidate.name);
-    const chosen = this.pickUnpostedResult(candidate.id, searchResponse.results);
+    const searchResponse = await this.searchEngine.searchControversy(candidate.name, user.mode);
+    const dedupeKey = `${userId}:${candidate.id}:${user.mode}`;
+    const unposted = searchResponse.results.filter(
+      (r) => !this.stateStore.hasUrlBeenPosted(dedupeKey, r.url),
+    );
 
-    if (!chosen) {
-      await this.stateStore.save(now);
+    // Always record artist cooldown so we don't re-query the same artist for 60 minutes
+    this.userRegistry.recordArtistProcessed(userId, candidate.id, now);
+    await this.userRegistry.save(now);
+
+    if (searchResponse.results.length > 0 && unposted.length === 0) {
       this.logger.info(
-        `No new unposted controversy found for "${candidate.name}" (${searchResponse.results.length} results already posted or empty).`,
+        `All controversy URLs for "${candidate.name}" were already posted for user ${userId}.`,
       );
       return null;
     }
 
-    this.stateStore.recordArtistProcessed(candidate.id, chosen.url, now);
+    const analysis = await this.dramaAnalyzer.analyze(candidate.name, user.mode, unposted);
+
+    if (!analysis.isRelevant) {
+      this.logger.info(
+        `DramaAnalyzer marked "${candidate.name}" as clean/not relevant (mode: ${user.mode}) — emitting clean embed.`,
+      );
+      const cleanEvent: FunaEvent = {
+        source: 'now_playing',
+        mode: user.mode,
+        isRelevant: false,
+        artist: candidate,
+        targetUserId: userId,
+        track,
+        timestamp: now,
+      };
+      this.emit('funa', cleanEvent);
+      return cleanEvent;
+    }
+
+    const matchedProvider =
+      unposted.find((r) => r.url === analysis.bestUrl)?.provider ?? searchResponse.provider;
+
+    this.stateStore.recordPostedUrl(dedupeKey, analysis.bestUrl);
     await this.stateStore.save(now);
 
     const event: FunaEvent = {
       source: 'now_playing',
+      mode: user.mode,
+      isRelevant: true,
       artist: candidate,
-      result: chosen,
+      targetUserId: userId,
       track,
+      result: {
+        title: analysis.headline,
+        snippet: analysis.summary,
+        url: analysis.bestUrl,
+        displayLink: analysis.sourceDomain,
+        provider: matchedProvider,
+      },
       timestamp: now,
     };
 
@@ -86,16 +148,18 @@ export class FunaOrchestrator extends EventEmitter {
   }
 
   /**
-   * Manual mode (/funa <artista>):
-   * Bypasses Spotify filters and 1-hour artist cooldown.
+   * Manual mode (/funa <artista> [modo]):
+   * Respects the user's configured mode unless overridden.
+   * Bypasses presence filters and 1-hour artist cooldown.
    * Enforces a 10-second per-user anti-spam cooldown.
    */
   public async handleManualFuna(
     artistName: string,
     userId: string,
     userTag: string,
+    modeOverride?: FunaMode,
     now: number = Date.now(),
-  ): Promise<FunaEvent | null> {
+  ): Promise<ManualFunaOutcome> {
     const lastUsed = this.manualUserCooldowns.get(userId);
     if (lastUsed !== undefined && now - lastUsed < MANUAL_USER_COOLDOWN_MS) {
       const remainingMs = MANUAL_USER_COOLDOWN_MS - (now - lastUsed);
@@ -104,60 +168,72 @@ export class FunaOrchestrator extends EventEmitter {
 
     this.manualUserCooldowns.set(userId, now);
 
-    const normalizedKey = `manual:${artistName.trim().toLowerCase()}`;
-    const searchResponse = await this.searchEngine.searchControversy(artistName);
+    const mode: FunaMode = modeOverride ?? this.userRegistry.getUser(userId)?.mode ?? 'normal';
+    const cleanName = artistName.trim();
+    const searchResponse = await this.searchEngine.searchControversy(cleanName, mode);
 
     if (searchResponse.results.length === 0) {
-      return null;
+      return { relevant: false, mode, artistName: cleanName };
     }
 
-    // Prefer an unposted result, or fall back to the top result for manual queries
-    const chosen =
-      this.pickUnpostedResult(normalizedKey, searchResponse.results) ?? searchResponse.results[0];
+    const analysis = await this.dramaAnalyzer.analyze(cleanName, mode, searchResponse.results);
+    if (!analysis.isRelevant) {
+      return { relevant: false, mode, artistName: cleanName };
+    }
 
-    this.stateStore.recordPostedUrl(normalizedKey, chosen.url);
+    const normalizedKey = `manual:${mode}:${cleanName.toLowerCase()}`;
+    const matchedProvider =
+      searchResponse.results.find((r) => r.url === analysis.bestUrl)?.provider ??
+      searchResponse.provider;
+
+    this.stateStore.recordPostedUrl(normalizedKey, analysis.bestUrl);
     await this.stateStore.save(now);
 
+    const result: SearchResult = {
+      title: analysis.headline,
+      snippet: analysis.summary,
+      url: analysis.bestUrl,
+      displayLink: analysis.sourceDomain,
+      provider: matchedProvider,
+    };
+
     return {
-      source: 'manual',
-      artist: {
-        id: normalizedKey,
-        name: artistName.trim(),
+      relevant: true,
+      event: {
+        source: 'manual',
+        mode,
+        isRelevant: true,
+        artist: {
+          id: normalizedKey,
+          name: cleanName,
+        },
+        result,
+        requestedBy: {
+          id: userId,
+          tag: userTag,
+        },
+        timestamp: now,
       },
-      result: chosen,
-      requestedBy: {
-        id: userId,
-        tag: userTag,
-      },
-      timestamp: now,
     };
   }
 
-  private selectEligibleArtist(artists: SpotifyArtist[], now: number): SpotifyArtist | null {
-    const lastArtistId = this.stateStore.getLastProcessedArtistId();
-
-    // Primary artist first, then secondary artists
+  private selectEligibleArtist(
+    artists: SpotifyArtist[],
+    lastArtistId: string | null,
+    isInCooldown: (artistId: string) => boolean,
+  ): SpotifyArtist | null {
     const orderedCandidates = [artists[0], ...artists.slice(1)];
 
     for (const artist of orderedCandidates) {
       if (artist.id === lastArtistId) {
         continue;
       }
-      if (this.stateStore.isArtistInCooldown(artist.id, ARTIST_COOLDOWN_MS, now)) {
+      if (isInCooldown(artist.id)) {
         continue;
       }
       return artist;
     }
 
-    return null;
-  }
-
-  private pickUnpostedResult(artistKey: string, results: SearchResult[]): SearchResult | null {
-    for (const result of results) {
-      if (!this.stateStore.hasUrlBeenPosted(artistKey, result.url)) {
-        return result;
-      }
-    }
     return null;
   }
 }

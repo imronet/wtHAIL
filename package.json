@@ -1,7 +1,7 @@
 {
-  "name": "wthial",
+  "name": "wthail",
   "version": "1.0.0",
-  "description": "wtHIAL (What The Hell Am I Listening) - Discord bot that monitors Spotify playback in real time and surfaces artist controversies with smart anti-spam filters.",
+  "description": "wtHAIL (What The Hell Am I Listening To?) - Community Discord bot that monitors Spotify via Discord Presence and surfaces artist controversies with Gemini AI filtering.",
   "main": "dist/index.js",
   "type": "commonjs",
   "scripts": {
@@ -9,7 +9,6 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
-    "spotify:auth": "tsx src/scripts/spotify-auth.ts",
     "test": "node --test dist/tests/*.test.js"
   },
   "keywords": [
@@ -17,10 +16,10 @@
     "spotify",
     "typescript",
     "discordjs",
-    "wthial",
+    "wthail",
     "open-source"
   ],
-  "author": "wtHIAL Contributors",
+  "author": "wtHAIL Contributors",
   "license": "MIT",
   "engines": {
     "node": ">=20.0.0"

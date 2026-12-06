@@ -1,7 +1,7 @@
 services:
-  wthial:
+  wthail:
     build: .
-    container_name: wthial-bot
+    container_name: wthail-bot
     restart: unless-stopped
     env_file:
       - .env

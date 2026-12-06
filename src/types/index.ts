@@ -1,6 +1,8 @@
 /**
- * Shared domain types for wtHIAL (What The Hell Am I Listening).
+ * Shared domain types for wtHAIL (What The Hell Am I Listening To?).
  */
+
+export type FunaMode = 'normal' | 'israel';
 
 export interface SpotifyArtist {
   id: string;
@@ -34,18 +36,40 @@ export interface SearchResponse {
   query: string;
 }
 
+export interface DramaAnalysisResult {
+  isRelevant: boolean;
+  headline: string;
+  summary: string;
+  bestUrl: string;
+  sourceDomain: string;
+}
+
 export type FunaTriggerSource = 'now_playing' | 'manual';
 
 export interface FunaEvent {
   source: FunaTriggerSource;
+  mode: FunaMode;
+  isRelevant: boolean;
   artist: SpotifyArtist;
-  result: SearchResult;
+  result?: SearchResult;
   track?: SpotifyTrack;
+  targetUserId?: string;
   requestedBy?: {
     id: string;
     tag: string;
   };
   timestamp: number;
+}
+
+export interface UserRecord {
+  userId: string;
+  active: boolean;
+  muted: boolean;
+  mode: FunaMode;
+  lastTrackId: string | null;
+  lastProcessedArtistId: string | null;
+  /** Map of artistId -> epoch timestamp (ms) of last processed funa for this user */
+  artistHistory: Record<string, number>;
 }
 
 export interface PersistedState {

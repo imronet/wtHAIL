@@ -1,0 +1,9 @@
+services:
+  wthial:
+    build: .
+    container_name: wthial-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
